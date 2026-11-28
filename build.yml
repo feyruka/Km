@@ -1,0 +1,716 @@
+name: APK derle
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p app/src/main/java/com/ekranfiltre app/src/main/res/values app/src/main/res/xml app/src/main/assets
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "EkranFiltre"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.ekranfiltre"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.ekranfiltre"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              androidResources {
+                  noCompress += "tflite"
+              }
+          }
+
+          dependencies {
+              implementation("org.tensorflow:tensorflow-lite:2.14.0")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.DarkActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".AppPickerActivity"
+                      android:exported="false" />
+
+                  <service
+                      android:name=".ScreenFilterService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".AppWatcherService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Ekran Filtre</string>
+              <string name="acc_desc">Hangi uygulamanın açık olduğunu görür ve uygunsuz içerik bulununca ekranı örter. Hiçbir veri cihazdan çıkmaz.</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="50"
+              android:description="@string/acc_desc" />
+          EOF
+
+          cat > app/src/main/java/com/ekranfiltre/MainActivity.kt <<'EOF'
+          package com.ekranfiltre
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var toggle: Button
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(pad, pad, pad, pad)
+
+                  status = TextView(this)
+                  status.textSize = 16f
+                  root.addView(status)
+
+                  val b1 = Button(this)
+                  b1.text = "1) Erişilebilirlik ayarlarını aç"
+                  b1.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  root.addView(b1)
+
+                  val b2 = Button(this)
+                  b2.text = "2) Hariç tutulacak uygulamaları seç"
+                  b2.setOnClickListener { startActivity(Intent(this, AppPickerActivity::class.java)) }
+                  root.addView(b2)
+
+                  toggle = Button(this)
+                  toggle.setOnClickListener { onToggle() }
+                  root.addView(toggle)
+
+                  val sv = ScrollView(this)
+                  sv.addView(root)
+                  setContentView(sv)
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  updateUi()
+              }
+
+              private fun updateUi() {
+                  val acc = AppWatcherService.instance != null
+                  val run = ScreenFilterService.running
+                  status.text = "Erişilebilirlik: " + (if (acc) "açık ✓" else "kapalı ✗") +
+                      "\nKoruma: " + (if (run) "çalışıyor ✓" else "durdu")
+                  toggle.text = if (run) "3) Korumayı durdur" else "3) Korumayı başlat"
+              }
+
+              private fun onToggle() {
+                  if (ScreenFilterService.running) {
+                      stopService(Intent(this, ScreenFilterService::class.java))
+                      Handler(Looper.getMainLooper()).postDelayed({ updateUi() }, 500)
+                      return
+                  }
+                  if (AppWatcherService.instance == null) {
+                      Toast.makeText(this, "Önce erişilebilirlik hizmetini aç", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), 1)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, ScreenFilterService::class.java)
+                      i.putExtra("resultCode", resultCode)
+                      i.putExtra("data", data)
+                      startForegroundService(i)
+                      Handler(Looper.getMainLooper()).postDelayed({ updateUi() }, 1200)
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/ekranfiltre/AppPickerActivity.kt <<'EOF'
+          package com.ekranfiltre
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.widget.ArrayAdapter
+          import android.widget.ListView
+
+          class AppPickerActivity : Activity() {
+              private var pkgs: List<String> = emptyList()
+              private lateinit var list: ListView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  title = "Hariç tutulacak uygulamalar"
+                  val pm = packageManager
+                  val launch = Intent(Intent.ACTION_MAIN)
+                  launch.addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(launch, 0)
+                      .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+                      .distinctBy { it.first }
+                      .filter { it.first != packageName }
+                      .sortedBy { it.second.lowercase() }
+                  pkgs = apps.map { it.first }
+
+                  list = ListView(this)
+                  list.choiceMode = ListView.CHOICE_MODE_MULTIPLE
+                  list.adapter = ArrayAdapter(
+                      this,
+                      android.R.layout.simple_list_item_multiple_choice,
+                      apps.map { it.second }
+                  )
+                  val saved = getSharedPreferences("prefs", MODE_PRIVATE)
+                      .getStringSet("excluded", emptySet()) ?: emptySet()
+                  for (i in pkgs.indices) {
+                      list.setItemChecked(i, saved.contains(pkgs[i]))
+                  }
+                  setContentView(list)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  val set = HashSet<String>()
+                  for (i in pkgs.indices) {
+                      if (list.isItemChecked(i)) set.add(pkgs[i])
+                  }
+                  getSharedPreferences("prefs", MODE_PRIVATE).edit().putStringSet("excluded", set).apply()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/ekranfiltre/AppWatcherService.kt <<'EOF'
+          package com.ekranfiltre
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityWindowInfo
+          import android.widget.TextView
+
+          class AppWatcherService : AccessibilityService() {
+              companion object {
+                  @Volatile var instance: AppWatcherService? = null
+                  @Volatile var currentPackage: String = ""
+              }
+
+              private var cover: View? = null
+              private val main = Handler(Looper.getMainLooper())
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+              }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  instance = null
+                  main.post { removeCover() }
+                  return super.onUnbind(intent)
+              }
+
+              override fun onInterrupt() {}
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  var pkg: String? = null
+                  try {
+                      for (w in windows) {
+                          if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive) {
+                              pkg = w.root?.packageName?.toString()
+                              break
+                          }
+                      }
+                  } catch (t: Throwable) {
+                  }
+                  if (pkg == null) pkg = event?.packageName?.toString()
+                  if (pkg != null && pkg != "com.android.systemui") currentPackage = pkg
+              }
+
+              fun setCover(show: Boolean) {
+                  main.post { if (show) addCover() else removeCover() }
+              }
+
+              private fun addCover() {
+                  if (cover != null) return
+                  try {
+                      val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                      val tv = TextView(this)
+                      tv.text = "Uygunsuz içerik gizlendi"
+                      tv.setTextColor(Color.LTGRAY)
+                      tv.gravity = Gravity.CENTER
+                      tv.setBackgroundColor(0xFF111111.toInt())
+                      val lp = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.OPAQUE
+                      )
+                      wm.addView(tv, lp)
+                      cover = tv
+                  } catch (t: Throwable) {
+                  }
+              }
+
+              private fun removeCover() {
+                  val v = cover ?: return
+                  try {
+                      val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                      wm.removeView(v)
+                  } catch (t: Throwable) {
+                  }
+                  cover = null
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/ekranfiltre/NsfwDetector.kt <<'EOF'
+          package com.ekranfiltre
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import org.tensorflow.lite.DataType
+          import org.tensorflow.lite.Interpreter
+          import java.io.FileInputStream
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.nio.channels.FileChannel
+
+          // Model: assets/nsfw.tflite
+          // 5 sinifli model sirasi: 0 drawings, 1 hentai, 2 neutral, 3 porn, 4 sexy
+          // 2 sinifli model sirasi: 0 guvenli, 1 uygunsuz
+          class NsfwDetector(context: Context) {
+              private val interpreter: Interpreter
+              val inH: Int
+              val inW: Int
+              private val isFloat: Boolean
+              private val input: ByteBuffer
+              private val output: Array<FloatArray>
+              private val pixels: IntArray
+
+              init {
+                  val fd = context.assets.openFd("nsfw.tflite")
+                  val model = FileInputStream(fd.fileDescriptor).channel
+                      .map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+                  val opts = Interpreter.Options()
+                  opts.setNumThreads(2)
+                  interpreter = Interpreter(model, opts)
+
+                  val t = interpreter.getInputTensor(0)
+                  val s = t.shape()
+                  inH = s[1]
+                  inW = s[2]
+                  isFloat = t.dataType() == DataType.FLOAT32
+                  input = ByteBuffer.allocateDirect(inH * inW * 3 * (if (isFloat) 4 else 1))
+                      .order(ByteOrder.nativeOrder())
+                  val n = interpreter.getOutputTensor(0).shape()[1]
+                  output = Array(1) { FloatArray(n) }
+                  pixels = IntArray(inH * inW)
+              }
+
+              fun score(bmp: Bitmap): Float {
+                  bmp.getPixels(pixels, 0, inW, 0, 0, inW, inH)
+                  input.rewind()
+                  if (isFloat) {
+                      for (c in pixels) {
+                          input.putFloat(((c shr 16) and 0xFF) / 255f)
+                          input.putFloat(((c shr 8) and 0xFF) / 255f)
+                          input.putFloat((c and 0xFF) / 255f)
+                      }
+                  } else {
+                      for (c in pixels) {
+                          input.put(((c shr 16) and 0xFF).toByte())
+                          input.put(((c shr 8) and 0xFF).toByte())
+                          input.put((c and 0xFF).toByte())
+                      }
+                  }
+                  input.rewind()
+                  interpreter.run(input, output)
+                  val p = output[0]
+                  return when (p.size) {
+                      5 -> p[1] + p[3] + p[4]
+                      2 -> p[1]
+                      else -> 0f
+                  }
+              }
+
+              fun close() {
+                  interpreter.close()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/ekranfiltre/ScreenFilterService.kt <<'EOF'
+          package com.ekranfiltre
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.widget.Toast
+
+          class ScreenFilterService : Service() {
+              companion object {
+                  @Volatile var running = false
+
+                  // Ekran kucultme orani (4 = ekranin dortte biri boyutunda yakala)
+                  private const val SCALE = 4
+                  // Iki tarama arasi en az bekleme (ms). Buyutursan pil az harcar, tepki yavaslar.
+                  private const val MIN_INTERVAL_MS = 150L
+                  // Uygunsuz icerik bulunca ekran kac ms ortulu kalsin
+                  private const val HOLD_MS = 2500L
+                  // Uygunsuz olma esigi (0-1). Dusurursen daha hassas olur.
+                  private const val THRESHOLD = 0.5f
+              }
+
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var display: VirtualDisplay? = null
+              private var detector: NsfwDetector? = null
+              private var thread: HandlerThread? = null
+              private var bg: Handler? = null
+
+              private var padded: Bitmap? = null
+              private var scaled: Bitmap? = null
+              private var scaledCanvas: Canvas? = null
+              private val srcRect = Rect()
+              private val dstRect = Rect()
+              private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+              private var lastRun = 0L
+              private var scheduled = false
+              private var covered = false
+              private val uncoverTask = Runnable { setCover(false) }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  startAsForeground()
+                  if (running) return START_NOT_STICKY
+                  val data = intent?.getParcelableExtra<Intent>("data")
+                  val code = intent?.getIntExtra("resultCode", 0) ?: 0
+                  if (data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  try {
+                      setup(code, data)
+                  } catch (t: Throwable) {
+                      val msg = if (t is java.io.FileNotFoundException) {
+                          "Model dosyası (nsfw.tflite) uygulamada yok"
+                      } else {
+                          "Başlatılamadı: " + t.message
+                      }
+                      toast(msg)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  running = true
+                  return START_NOT_STICKY
+              }
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("filtre", "Ekran koruması", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val n = Notification.Builder(this, "filtre")
+                      .setContentTitle("Ekran koruması çalışıyor")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setOngoing(true)
+                      .build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+              }
+
+              private fun setup(code: Int, data: Intent) {
+                  val d = NsfwDetector(this)
+                  detector = d
+                  val sb = Bitmap.createBitmap(d.inW, d.inH, Bitmap.Config.ARGB_8888)
+                  scaled = sb
+                  scaledCanvas = Canvas(sb)
+                  dstRect.set(0, 0, d.inW, d.inH)
+
+                  val th = HandlerThread("capture")
+                  th.start()
+                  thread = th
+                  val h = Handler(th.looper)
+                  bg = h
+
+                  val dm = resources.displayMetrics
+                  val w = maxOf(dm.widthPixels / SCALE, 16)
+                  val hh = maxOf(dm.heightPixels / SCALE, 16)
+
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val p = mpm.getMediaProjection(code, data)
+                  projection = p
+                  p.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          stopSelf()
+                      }
+                  }, h)
+
+                  val r = ImageReader.newInstance(w, hh, PixelFormat.RGBA_8888, 2)
+                  reader = r
+                  r.setOnImageAvailableListener({ schedule() }, h)
+                  display = p.createVirtualDisplay(
+                      "filtre", w, hh, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      r.surface, null, h
+                  )
+              }
+
+              private fun schedule() {
+                  if (scheduled) return
+                  scheduled = true
+                  val wait = (lastRun + MIN_INTERVAL_MS - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+                  bg?.postDelayed({
+                      scheduled = false
+                      lastRun = SystemClock.uptimeMillis()
+                      process()
+                  }, wait)
+              }
+
+              private fun process() {
+                  var img: Image? = null
+                  try {
+                      img = reader?.acquireLatestImage()
+                  } catch (t: Throwable) {
+                  }
+                  val image: Image = img ?: return
+                  try {
+                      val pkg = AppWatcherService.currentPackage
+                      if (pkg == packageName || excluded().contains(pkg)) {
+                          if (covered) setCover(false)
+                          return
+                      }
+                      if (covered) return
+                      if (classify(image) >= THRESHOLD) setCover(true)
+                  } catch (t: Throwable) {
+                  } finally {
+                      image.close()
+                  }
+              }
+
+              private fun classify(img: Image): Float {
+                  val plane = img.planes[0]
+                  val rowWidth = plane.rowStride / plane.pixelStride
+                  var p = padded
+                  if (p == null || p.width != rowWidth || p.height != img.height) {
+                      p = Bitmap.createBitmap(rowWidth, img.height, Bitmap.Config.ARGB_8888)
+                      padded = p
+                  }
+                  plane.buffer.rewind()
+                  p.copyPixelsFromBuffer(plane.buffer)
+                  srcRect.set(0, 0, img.width, img.height)
+                  val sb = scaled!!
+                  scaledCanvas!!.drawBitmap(p, srcRect, dstRect, paint)
+                  return detector!!.score(sb)
+              }
+
+              private fun setCover(show: Boolean) {
+                  covered = show
+                  AppWatcherService.instance?.setCover(show)
+                  bg?.removeCallbacks(uncoverTask)
+                  if (show) bg?.postDelayed(uncoverTask, HOLD_MS)
+              }
+
+              private fun excluded(): Set<String> {
+                  return getSharedPreferences("prefs", Context.MODE_PRIVATE)
+                      .getStringSet("excluded", emptySet()) ?: emptySet()
+              }
+
+              private fun toast(msg: String) {
+                  Handler(Looper.getMainLooper()).post {
+                      Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  bg?.removeCallbacksAndMessages(null)
+                  try { display?.release() } catch (t: Throwable) {}
+                  try { reader?.close() } catch (t: Throwable) {}
+                  try { projection?.stop() } catch (t: Throwable) {}
+                  try { detector?.close() } catch (t: Throwable) {}
+                  thread?.quitSafely()
+                  AppWatcherService.instance?.setCover(false)
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          # Model dosyasi repoda model/nsfw.tflite olarak varsa uygulamaya kat
+          if [ -f model/nsfw.tflite ]; then
+            cp model/nsfw.tflite app/src/main/assets/nsfw.tflite
+          fi
+
+      - name: Derle
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: APK yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: EkranFiltre-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
